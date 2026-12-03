@@ -12,15 +12,15 @@
 
 ```
 JumpServer                    ← 动态文件夹
-├── k8s-master01 (10.0.0.10)
-│   ├── root
-│   └── dev
-├── web-01 (10.0.0.11)
-│   └── root
-└── 生产环境/k8s                ← 按 JumpServer 资产树分组（可选）
-    └── node-03 (10.0.0.13)
-        └── root
+└── Default
+    └── 生产环境
+        └── k8s
+            └── k8s-master01 (10.0.0.10)
+                ├── root@10.0.0.10
+                └── dev@10.0.0.10
 ```
+
+同步目录时显示上面的层级，默认在 `JumpServer` 下直接列出各台资产。
 
 ## 为什么不是「真·插件」
 
@@ -78,23 +78,9 @@ Royal TSX 就把这些对象渲染成导航栏里的连接，并且可以随时 
 导入文件已经帮你把 Credential 模式设成 `Specify username and password`、用户名
 预填好了，你只需要补密码。
 
-**它是怎么送进脚本的**：Royal TSX 会把脚本正文里的替换 token 先替换成实际值，再把
-展开后的脚本写成临时文件执行。所以脚本正文里写的是 `$EffectiveUsername$` 和
-`$EffectivePassword$` 两行，运行时它们已经变成了你的用户名和密码。
-
-直接把它们拼进 shell 变量是危险的（密码里有引号、`$`、反引号就会破坏脚本）。这里用
-的是引号包住的 heredoc：
-
-```sh
-env python3 /path/to/jms_royaltsx.py <<'JMS_CREDS_EOF'
-$EffectiveUsername$
-$EffectivePassword$
-JMS_CREDS_EOF
-```
-
-定界符带了引号，bash 会原样把内容交给 Python 的 stdin，不做任何展开和分词，所以密码
-里有什么字符都没关系。有测试专门跑 `it's "fine" $HOME \`id\` ; echo pwned` 这种密码
-来盯这一点。
+新版导入文件使用 **Advanced → Dynamic Folder Script → Environment Variables**，
+由 Royal TSX 把 `$EffectiveUsername$` 和 `$EffectivePassword$` 解析成环境变量。
+之前导入的文件夹仍可以通过原来的 stdin 启动脚本传递凭据。
 
 ### SSH 用什么认证
 
@@ -262,6 +248,24 @@ security add-generic-password -s royaltsx-jumpserver -a '<JumpServer用户名>' 
 > 动态文件夹的内容是只读的，每次 Reload 重新生成。想打开文档时自动刷新，在文件夹
 > 属性 → Advanced 里勾上 *Reload contents automatically*。
 
+### 选择是否同步堡垒机目录
+
+打开 `JumpServer` 动态文件夹的 **Properties → Custom Properties**，调整
+**Sync JumpServer Folders**，保存后右键文件夹选 **Reload**。
+
+| 选项 | Royal TSX 里的层级 |
+| --- | --- |
+| **No**（默认） | `JumpServer → 资产 → 账号` |
+| **Yes** | `JumpServer → 堡垒机目录 → … → 资产 → 账号` |
+
+开启后，文件夹来自当前账号的「我的资产」。同一台资产可以出现在多个授权目录里，
+没有匹配到目录的资产会直接列在动态文件夹下。
+
+已导入旧版的用户先重新运行 `./install.sh` 更新脚本。现有动态文件夹可以直接改
+`~/.config/royaltsx-jumpserver/config.json` 的 `options.group_by` 并 Reload。
+`node` 开启目录同步，`asset` 恢复平铺。想使用界面开关时，导入新版生成的
+`dist/JumpServer.rdfe`。导入时用配置文件初始化开关，之后以该动态文件夹里选择的值为准。
+
 ### 可选的终端自检
 
 想在终端里确认 API 和 SSH 端口通不通：
@@ -310,7 +314,7 @@ koko SSH   : jumpserver.example.com:2222
 | `terminal.history_unlimited` | `false` | 不限滚动缓冲行数 |
 | `org_id` | 空 | 多组织部署时填组织 UUID，会作为 `X-JMS-ORG` 头发送 |
 | `verify_tls` | `true` | 自签证书的部署可以改成 `false` |
-| `options.group_by` | `asset` | `asset` 按资产分组；`node` 按 JumpServer 资产树分组 |
+| `options.group_by` | `asset` | `asset` 平铺资产，`node` 同步 JumpServer 目录。有界面开关时以界面选择为准 |
 | `options.include_accounts` | `true` | 关掉则每个资产只生成一个用你自己账号的连接 |
 | `options.skip_manual_accounts` | `true` | 跳过「手动输入」这类伪账号（`@INPUT`），它没法用直连格式表达 |
 | `options.separator` | `auto` | `auto` 会优先用 `@`，账号名里含 `@` 时自动改用 `#` |
@@ -337,14 +341,11 @@ koko SSH   : jumpserver.example.com:2222
 `python3 ~/.config/royaltsx-jumpserver/jms_royaltsx.py`，错误信息会打到 stderr。
 
 **Reload 说「没有取到 JumpServer 密码」，但我在 Credentials 页填了**
-报错信息里会给出排查线索（**只列变量名和状态，不会打印密码**）：
 
-- 「stdin（heredoc）里什么都没收到」→ 脚本正文里的 `$EffectiveUsername$` /
-  `$EffectivePassword$` 没被替换。多半是导入时脚本没带这两行，或者文件夹的
-  Advanced 里替换 token 的模式被改成了 Environment Variables 但 token 列表是空的。
-  对照 `dist/JumpServer.rdfe` 里的 Script 内容，确认那两行在。
-- 「stdin 里只收到用户名，没有密码」→ token 替换正常，但 Credentials 页的密码是空的。
-- 「环境变量里有：…」→ 你用的是 Environment Variables 模式，脚本也支持，照常工作。
+在新版动态文件夹的 **Advanced → Dynamic Folder Script** 里确认 Token Handling
+为 **Environment Variables**，Tokens 里包含 `$EffectiveUsername$` 和
+`$EffectivePassword$`。如果还在使用旧版动态文件夹，确认 Script 正文里的两个凭据
+token 都在。排查日志只显示变量名和读取状态。
 
 **连上以后停在 `Opt>` 菜单**
 说明 koko 没识别出直连格式，退回了交互菜单。检查 `--check` 里样例资产的用户名
@@ -372,7 +373,7 @@ python3 ~/.config/royaltsx-jumpserver/jms_royaltsx.py --raw /api/v1/perms/users/
 | `GET /api/v1/users/profile/` | 当前用户 |
 | `GET /api/v1/perms/users/self/assets/` | 我有权限的资产（分页） |
 | `GET /api/v1/perms/users/self/assets/<uuid>/` | 资产详情，含 `permed_accounts` 账号列表 |
-| `GET /api/v1/perms/users/self/nodes/` | 我有权限的资产树节点（按节点分组时用） |
+| `GET /api/v1/perms/users/self/nodes/all-with-assets/tree/` | 「我的资产」的目录和资产归属（开启目录同步时使用） |
 
 账号列表藏在资产**详情**里（`AssetPermedDetailSerializer.permed_accounts`），所以
 每个资产要额外一次请求——`options.workers` 控制并发。

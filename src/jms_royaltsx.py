@@ -48,6 +48,10 @@ SCRIPT_PATH = os.path.join(CONFIG_DIR, "jms_royaltsx.py")
 # The wrapper Royal TSX runs for "local" connections, so the terminal session
 # outlives any single SSH connection.
 TERMINAL_SCRIPT_PATH = os.path.join(CONFIG_DIR, "jms_terminal.sh")
+DYNAMIC_FOLDER_ENV_PREFIX = "DynFolder_"
+SYNC_FOLDERS_PROPERTY = "Sync JumpServer Folders"
+SYNC_FOLDERS_TOKEN = "CustomProperty." + SYNC_FOLDERS_PROPERTY.replace(" ", "")
+SYNC_FOLDERS_ENV = DYNAMIC_FOLDER_ENV_PREFIX + SYNC_FOLDERS_TOKEN.replace(".", "_")
 
 DEFAULT_CONFIG = {
     "base_url": "",
@@ -154,6 +158,11 @@ def load_config():
     except ValueError as exc:
         die("配置文件不是合法的 JSON: {0}".format(exc))
     cfg = deep_merge(DEFAULT_CONFIG, raw)
+    sync_folders = os.environ.get(SYNC_FOLDERS_ENV, "").strip().lower()
+    if sync_folders in ("yes", "true", "1"):
+        cfg["options"] = dict(cfg["options"], group_by="node")
+    elif sync_folders in ("no", "false", "0"):
+        cfg["options"] = dict(cfg["options"], group_by="asset")
     if not cfg["base_url"]:
         die("配置项 base_url 未设置（例如 https://jumpserver.example.com）")
     cfg["base_url"] = cfg["base_url"].rstrip("/")
@@ -183,10 +192,10 @@ def credential_debug_hint():
     if stdin_password:
         lines.append("stdin 里收到了凭据。")
     elif os.environ.get("JMS_CREDS_ON_STDIN") != "1":
-        lines.append("脚本没有从 bootstrap 拿到标记（JMS_CREDS_ON_STDIN），"
-                     "所以没去读 stdin。\n"
-                     "  常见原因：动态文件夹里还是旧版导入的脚本正文。"
-                     "用最新的 dist/JumpServer.rdfe 重新导入一次即可。")
+        lines.append("新版导入文件通过 Advanced → Dynamic Folder Script 的环境变量传递凭据，"
+                     "请确认已配置 $EffectiveUsername$ 和 $EffectivePassword$。\n"
+                     "  旧版脚本通过 stdin 传递凭据，需要 JMS_CREDS_ON_STDIN 标记。"
+                     "也可以用最新的 dist/JumpServer.rdfe 重新导入。")
     elif stdin_username:
         lines.append("stdin 里只收到用户名，没有密码——"
                      "说明 Credentials 页的密码没填，或者密码 token 没被替换。")
@@ -440,7 +449,7 @@ class JmsClient:
             'headers="(request-target) accept date",signature="{1}"'
         ).format(auth["access_key_id"], signature)
 
-    def _request(self, method, path, params=None, body=None):
+    def _request(self, method, path, params=None, body=None, *, with_headers=False):
         if params:
             path = path + "?" + urllib.parse.urlencode(params, doseq=True)
         url = self.base + path
@@ -463,6 +472,7 @@ class JmsClient:
             with urllib.request.urlopen(request, timeout=self.timeout,
                                         context=self.ssl_ctx) as response:
                 raw = response.read().decode("utf-8", "replace")
+                response_headers = response.headers
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")[:600]
             if exc.code == 401:
@@ -473,15 +483,14 @@ class JmsClient:
         except OSError as exc:
             die("连接 {0} 失败: {1}".format(url, exc))
 
-        if not raw.strip():
-            return {}
         try:
-            return json.loads(raw)
+            data = json.loads(raw) if raw.strip() else {}
         except ValueError:
             die("{0} 返回的不是 JSON: {1}".format(path, raw[:300]))
+        return (data, response_headers) if with_headers else data
 
-    def get(self, path, **params):
-        return self._request("GET", path, params=params or None)
+    def get(self, path, *, with_headers=False, **params):
+        return self._request("GET", path, params=params or None, with_headers=with_headers)
 
     def paginate(self, path, **params):
         """Follow DRF's `next` links and yield every result."""
@@ -509,13 +518,28 @@ def fetch_assets(client):
     return list(client.paginate("/api/v1/perms/users/self/assets/"))
 
 
-def fetch_nodes(client):
-    """id -> node full path, e.g. '/生产环境/k8s'."""
-    mapping = {}
-    for node in client.paginate("/api/v1/perms/users/self/nodes/"):
-        path = node.get("full_value") or node.get("value") or node.get("name") or ""
-        mapping[node.get("id")] = path.strip("/")
-    return mapping
+ASSET_TREE_PATH = "/api/v1/perms/users/self/nodes/all-with-assets/tree/"
+
+
+def fetch_asset_tree(client):
+    """Read the same authorized node and asset placements as Luna's My Assets."""
+    rows = []
+    offset = 0
+    while True:
+        params = {"offset": offset} if offset else {}
+        page, headers = client.get(ASSET_TREE_PATH, with_headers=True, **params)
+        if not isinstance(page, list):
+            die("JumpServer 的资产目录接口没有返回列表")
+        rows.extend(page)
+        if not page:
+            return rows
+
+        next_offset = int(headers.get("X-JMS-TREE-OFFSET") or 0)
+        if not next_offset:
+            return rows
+        if next_offset <= offset:
+            die("JumpServer 的资产目录分页偏移量没有增加")
+        offset = next_offset
 
 
 def fetch_asset_detail(client, asset_id):
@@ -523,14 +547,11 @@ def fetch_asset_detail(client, asset_id):
 
 
 def collect(cfg, client):
-    """Return [(asset, accounts), ...] for every asset the user may reach."""
+    """Return the authorized asset/account pairs and optional tree rows."""
     assets = fetch_assets(client)
-    if not assets:
-        return [], {}
-
-    nodes = {}
+    tree_rows = []
     if cfg["options"].get("group_by") == "node":
-        nodes = fetch_nodes(client)
+        tree_rows = fetch_asset_tree(client)
 
     workers = max(1, int(cfg["options"].get("workers") or 8))
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -541,7 +562,7 @@ def collect(cfg, client):
     for asset, detail in zip(assets, details):
         accounts = (detail or {}).get("permed_accounts") or []
         pairs.append((asset, accounts))
-    return pairs, nodes
+    return pairs, tree_rows
 
 
 # --------------------------------------------------------------------------- #
@@ -710,40 +731,36 @@ def asset_notes(asset, account_names):
         html.escape(str(asset.get("name") or "")), body)
 
 
-class FolderTree:
-    """Builds nested Folder objects.
+def place_node_folders(rows, root):
+    """Attach permitted nodes and find their child lists for each asset ID."""
+    nodes = {row["id"]: row for row in rows if row.get("isParent") and row["id"] != "favorite"}
+    folders = {}
+    for key, row in nodes.items():
+        # The tree's display name ends in an asset count. Use the node's name
+        # so a change in the count does not look like a folder rename.
+        name = row.get("meta", {}).get("data", {}).get("value") or row["name"]
+        folders[key] = {"Type": "Folder", "Name": safe_folder_name(name), "Objects": []}
 
-    rJSON's `Path` shorthand cannot set properties on the folders themselves,
-    so anything that should show up on an asset row -- a description, notes --
-    requires making the folders first-class objects and nesting into them.
-    """
+    for key, row in nodes.items():
+        parent = folders.get(row.get("pId"))
+        children = parent["Objects"] if parent else root
+        children.append(folders[key])
 
-    def __init__(self):
-        self.roots = []
-        self._by_path = {}
-
-    def ensure(self, parts):
-        """Return (leaf folder, its Objects list), creating the chain."""
-        listing = self.roots
-        key = ""
-        node = None
-        for part in parts:
-            key = (key + "/" + part) if key else part
-            node = self._by_path.get(key)
-            if node is None:
-                node = {"Type": "Folder", "Name": part, "Objects": []}
-                self._by_path[key] = node
-                listing.append(node)
-            listing = node["Objects"]
-        return node, listing
+    placements = {}
+    for row in rows:
+        parent_key = row.get("pId")
+        if not row.get("isParent") and parent_key in folders:
+            # JumpServer can return the same asset more than once even within
+            # a single folder. Keep one placement per asset and node pair.
+            placements.setdefault(row["id"], {})[parent_key] = folders[parent_key]["Objects"]
+    return placements
 
 
-def build_objects(cfg, pairs, nodes):
+def build_objects(cfg, pairs, tree_rows):
     options = cfg["options"]
     jms_user, password = resolve_credentials(cfg)
     jms_user = jms_user or "unknown"
 
-    group_by = options.get("group_by") or "asset"
     prefix = [p for p in (options.get("path_prefix") or "").split("/") if p]
     skip_manual = options.get("skip_manual_accounts", True)
     use_uuid = options.get("use_uuid_as_target", False)
@@ -757,7 +774,13 @@ def build_objects(cfg, pairs, nodes):
         die("connection_mode 是 local，但找不到 {0}\n"
             "重新跑一次 install.sh 把包装脚本装上。".format(TERMINAL_SCRIPT_PATH))
 
-    tree = FolderTree()
+    roots = []
+    root_assets = roots
+    for part in prefix:
+        folder = {"Type": "Folder", "Name": part, "Objects": []}
+        root_assets.append(folder)
+        root_assets = folder["Objects"]
+    placements = place_node_folders(tree_rows, root_assets)
     skipped = 0
 
     for asset, accounts in pairs:
@@ -767,12 +790,6 @@ def build_objects(cfg, pairs, nodes):
         title = safe_folder_name(title)
         # Tabs only show the connection name, so qualify it with the address.
         suffix = "" if name_format == "account" else "@" + (address or name)
-
-        parts = list(prefix)
-        if group_by == "node" and asset.get("nodes"):
-            node_path = nodes.get(asset["nodes"][0], "")
-            parts += [p for p in node_path.split("/") if p]
-        parts.append(title)
 
         target = pick_target(asset, use_uuid)
 
@@ -796,9 +813,17 @@ def build_objects(cfg, pairs, nodes):
             continue
 
         names = account_display_names(usable, suffix)
-        folder, listing = tree.ensure(parts)
-        folder["Description"] = asset_summary(asset)
-        folder["Notes"] = asset_notes(asset, names)
+        listing = []
+        folder = {
+            "Type": "Folder",
+            "Name": title,
+            "Description": asset_summary(asset),
+            "Notes": asset_notes(asset, names),
+            "Objects": listing,
+        }
+        destinations = placements.get(asset["id"])
+        for children in destinations.values() if destinations else (root_assets,):
+            children.append(folder)
 
         for (account, account_user), display in zip(usable, names):
             try:
@@ -827,7 +852,7 @@ def build_objects(cfg, pairs, nodes):
 
     if skipped:
         log("注意: {0} 个资产没有任何可用账号，已跳过".format(skipped))
-    return tree.roots
+    return roots if root_assets else []
 
 
 def count_connections(objects):
@@ -841,8 +866,8 @@ def count_connections(objects):
 
 
 def emit(cfg, client):
-    pairs, nodes = collect(cfg, client)
-    objects = build_objects(cfg, pairs, nodes)
+    pairs, tree_rows = collect(cfg, client)
+    objects = build_objects(cfg, pairs, tree_rows)
     document = {
         "Objects": objects,
     }
@@ -855,24 +880,9 @@ def emit(cfg, client):
 # the .rdfe import file
 # --------------------------------------------------------------------------- #
 
-# Royal TSX performs $token$ substitution on this text and prepends the
-# interpreter's shebang, so the file itself must contain no '$' and no '#!'
-# outside the two tokens below.
-#
-# The credential is fed to Python on stdin through a heredoc with a *quoted*
-# delimiter, which bash passes through byte for byte. That is what makes it
-# safe to substitute a password inline: quotes, '$' or backticks in the
-# password cannot break the script the way `VAR='$Token$'` would.
-BOOTSTRAP = (
-    "# 真正的逻辑在下面这个 Python 文件里，方便在终端直接跑和调试。\n"
-    "# 下面两行会被 Royal TSX 替换成 Credentials 页里填的用户名和密码，\n"
-    "# 通过引号包住的 heredoc 传进去，所以密码里有引号或特殊字符也没问题。\n"
-    "env JMS_CREDS_ON_STDIN=1 python3 " + SCRIPT_PATH
-    + " <<'JMS_CREDS_EOF'\n"
-    "$EffectiveUsername$\n"
-    "$EffectivePassword$\n"
-    "JMS_CREDS_EOF\n"
-)
+# Royal TSX provides both the mode and credentials via environment variables.
+# Existing folders with the older stdin bootstrap are still accepted.
+BOOTSTRAP = "env python3 " + shlex.quote(SCRIPT_PATH) + "\n"
 
 NOTES = """<h2><strong>JumpServer</strong></h2>
 <p>把 JumpServer 上有权限访问的资产和账号列成一棵可点击的树，点一下就直接
@@ -887,14 +897,18 @@ SSH 到目标机器，不再需要在堡垒机的 TUI 菜单里翻找。</p>
 </ol>
 <p>之后展开任意一台机器，点下面的账号即可连接。</p>
 
+<h3>资产目录</h3>
+<p>在 <strong>Custom Properties</strong> 把 <strong>Sync JumpServer Folders</strong>
+设为 <strong>Yes</strong>，刷新后按 JumpServer「我的资产」的目录浏览。设为
+<strong>No</strong>，刷新后直接列出各台资产。</p>
+
 <h3>说明</h3>
 <ul>
 <li>SSH 目标是 koko（JumpServer 的 SSH 服务）：<code>{ssh_target}</code>。</li>
 <li>用户名按 koko 的直连格式拼成
     <code>用户名@账号@资产IP</code>，由脚本自动生成。</li>
 <li>本机需要 Python 3（macOS 自带 <code>/usr/bin/python3</code>）。</li>
-<li>配置文件 <code>~/.config/royaltsx-jumpserver/config.json</code>
-    只在需要改分组方式等选项时才动。</li>
+<li>其他选项可在 <code>~/.config/royaltsx-jumpserver/config.json</code> 里调整。</li>
 </ul>
 """
 
@@ -915,6 +929,7 @@ def emit_rdfe(path):
     username = (cfg.get("auth") or {}).get("username") or ""
     koko = cfg.get("koko") or {}
     ssh_target = "{0}:{1}".format(koko.get("host") or "?", koko.get("port") or "?")
+    sync_folders = cfg["options"].get("group_by") == "node"
 
     document = {
         "Name": "Dynamic Folder Export",
@@ -926,6 +941,7 @@ def emit_rdfe(path):
                 "Notes": NOTES.format(ssh_target=ssh_target),
                 "CustomProperties": [
                     {"Name": "配置", "Type": "Header", "Value": ""},
+                    {"Name": SYNC_FOLDERS_PROPERTY, "Type": "YesNo", "Value": str(sync_folders)},
                     {"Name": "配置文件路径", "Type": "Text", "Value": CONFIG_PATH},
                     {"Name": "koko SSH", "Type": "Text", "Value": ssh_target},
                 ],
@@ -936,12 +952,11 @@ def emit_rdfe(path):
                 "DynamicCredentialScriptInterpreter": "json",
                 "DynamicCredentialScript": "{\n\t\"Username\": \"user\",\n\t\"Password\": \"pass\"\n}",
                 "Script": BOOTSTRAP,
-                # Credential settings, so the password is typed once in the GUI
-                # and stays encrypted in the document instead of sitting in a
-                # file on disk. The default token mode (inline substitution) is
-                # left alone: the bootstrap consumes the substituted values via
-                # a quoted heredoc, so there is no reason to switch the folder
-                # to Environment Variables mode.
+                "DynamicFolderScriptTokenMode": "EnvironmentVariables",
+                "DynamicFolderScriptEnvironmentPrefix": DYNAMIC_FOLDER_ENV_PREFIX,
+                "DynamicFolderScriptTokens": [
+                    "$EffectiveUsername$", "$EffectivePassword$", "$" + SYNC_FOLDERS_TOKEN + "$",
+                ],
                 "Properties": {
                     "CredentialMode": 2,
                     "CredentialFromParent": False,

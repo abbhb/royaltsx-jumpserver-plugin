@@ -5,11 +5,14 @@
 Run with:  python3 tests/test_royaljson.py
 """
 
+import json
 import os
 import pathlib
 import subprocess
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
@@ -129,18 +132,22 @@ DETAIL_WEB = dict(ASSET_WEB, permed_accounts=[
 class FakeClient:
     """Stands in for JmsClient, replaying JumpServer's own payload shapes."""
 
-    def __init__(self, assets, details, nodes=()):
+    def __init__(self, assets, details, tree_pages=None):
         self.assets = assets
         self.details = details
-        self.nodes = list(nodes)
+        self.tree_pages = tree_pages or {}
+        self.tree_offsets = []
 
     def paginate(self, path, **params):
-        if path.endswith("/nodes/"):
-            yield from self.nodes
-        else:
-            yield from self.assets
+        if path != "/api/v1/perms/users/self/assets/":
+            raise AssertionError("unexpected path " + path)
+        yield from self.assets
 
-    def get(self, path, **params):
+    def get(self, path, *, with_headers=False, offset=0):
+        if path == "/api/v1/perms/users/self/nodes/all-with-assets/tree/" and with_headers:
+            self.tree_offsets.append(offset)
+            page, next_offset = self.tree_pages[offset]
+            return page, {"X-JMS-TREE-OFFSET": str(next_offset)}
         for asset_id, detail in self.details.items():
             if asset_id in path:
                 return detail
@@ -158,8 +165,8 @@ def walk(objects, prefix=()):
 
 def build(cfg, client):
     """Every (folder path, connection) pair the generator produces."""
-    pairs, nodes = jms.collect(cfg, client)
-    return list(walk(jms.build_objects(cfg, pairs, nodes)))
+    pairs, tree_rows = jms.collect(cfg, client)
+    return list(walk(jms.build_objects(cfg, pairs, tree_rows)))
 
 
 def connections(cfg, client):
@@ -225,8 +232,6 @@ class TestBuildObjects(StdinIsolated):
         self.client = FakeClient(
             [ASSET_MASTER, ASSET_WEB],
             {ASSET_MASTER["id"]: DETAIL_MASTER, ASSET_WEB["id"]: DETAIL_WEB},
-            nodes=[{"id": "n-1", "name": "k8s", "value": "/prod/k8s",
-                    "full_value": "/prod/k8s", "key": "k8s"}],
         )
 
     def test_one_connection_per_account(self):
@@ -337,10 +342,35 @@ class TestBuildObjects(StdinIsolated):
         self.assertEqual(web[0]["Username"], "alice@root@" + ASSET_WEB["id"])
 
     def test_group_by_node_nests_under_the_node_path(self):
-        cfg = base_config(options={"group_by": "node"})
-        paths = [path for path, obj in build(cfg, self.client)
-                 if "master" in path[-1]]
-        self.assertEqual(paths[0], ("prod", "k8s", "k8s-master01 (10.0.0.10)"))
+        # Luna uses tree keys (rather than the UUIDs in asset.nodes) and can
+        # return repeated placements, including copies from a later page.
+        favorite = {"id": "favorite", "name": "Favorite (1)", "isParent": True}
+        root = {"id": "1", "name": "Default (2)", "pId": "", "isParent": True,
+                "meta": {"data": {"value": "Default"}}}
+        prod = {"id": "1:2", "name": "生产环境 (1)", "pId": "1", "isParent": True,
+                "meta": {"data": {"value": "生产环境"}}}
+        k8s = {"id": "1:2:3", "name": "K8s (1)", "pId": "1:2", "isParent": True,
+               "meta": {"data": {"value": "K8s"}}}
+        placement = {"id": ASSET_MASTER["id"], "pId": "1:2:3", "isParent": False}
+        self.client.tree_pages = {
+            0: ([favorite, k8s, root, prod, placement,
+                 dict(placement, pId="favorite"),
+                 {"id": "outside-asset-list", "pId": "1:2:3", "isParent": False}], 1),
+            1: ([placement, dict(placement, pId="1:2")], 3),
+            3: ([], 3),
+        }
+        cfg = base_config(options={"group_by": "node", "path_prefix": "环境/堡垒机"})
+        built = build(cfg, self.client)
+        self.assertEqual(self.client.tree_offsets, [0, 1, 3])
+        title = "k8s-master01 (10.0.0.10)"
+        prefix = ("环境", "堡垒机", "Default", "生产环境")
+        self.assertCountEqual(
+            [(path, obj["Name"]) for path, obj in built],
+            [(prefix + folders + (title,), name)
+             for folders in [("K8s",), ()]
+             for name in ["root@10.0.0.10", "deploy@10.0.0.10"]]
+            + [(("环境", "堡垒机", "web-01 (web-01.internal)"), "root@web-01.internal")],
+        )
 
     def test_password_can_be_left_out_of_connections(self):
         # With connection_auth "none" the password stays in the folder's
@@ -559,37 +589,32 @@ class TestStdinCredentials(StdinIsolated):
 class TestBootstrap(unittest.TestCase):
     """The generated script text is handed to Royal TSX verbatim."""
 
-    def test_only_the_two_credential_tokens_use_a_dollar_sign(self):
-        # Royal TSX substitutes every $token$ in this text, so a stray '$'
-        # elsewhere would be misread as a token.
-        remainder = jms.BOOTSTRAP
-        for token in ("$EffectiveUsername$", "$EffectivePassword$"):
-            self.assertIn(token, remainder)
-            remainder = remainder.replace(token, "", 1)
-        self.assertNotIn("$", remainder)
+    def test_rdfe_exports_mode_and_credentials_in_the_environment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "JumpServer.rdfe"
+            with patch.object(jms, "CONFIG_PATH", str(path.with_suffix(".json"))):
+                jms.emit_rdfe(path)
+            folder = json.loads(path.read_text(encoding="utf-8"))["Objects"][0]
+
+        self.assertIn({"Name": "Sync JumpServer Folders", "Type": "YesNo", "Value": "False"},
+                      folder["CustomProperties"])
+        self.assertEqual(folder["DynamicFolderScriptTokenMode"], "EnvironmentVariables")
+        self.assertEqual(folder["DynamicFolderScriptEnvironmentPrefix"], "DynFolder_")
+        self.assertEqual(folder["DynamicFolderScriptTokens"],
+                         ["$EffectiveUsername$", "$EffectivePassword$",
+                          "$CustomProperty.SyncJumpServerFolders$"])
+        self.assertNotIn("$", folder["Script"])
 
     def test_carries_no_shebang(self):
         # Royal TSX prepends the interpreter's own.
         self.assertNotIn("#!", jms.BOOTSTRAP)
 
-    def test_heredoc_delimiter_is_quoted(self):
-        # With an unquoted delimiter bash would expand and word-split whatever
-        # the substituted password contains before Python ever saw it.
-        self.assertIn("<<'JMS_CREDS_EOF'", jms.BOOTSTRAP)
-
-    def test_heredoc_passes_shell_metacharacters_through_untouched(self):
-        nasty = "it's \"fine\" $HOME `id` \\ ; echo pwned"
-        script = ("python3 -c 'import sys;sys.stdout.write(sys.stdin.read())'"
-                  " <<'JMS_CREDS_EOF'\nalice\n" + nasty + "\nJMS_CREDS_EOF\n")
-        out = subprocess.run(["bash", "-c", script],
-                             capture_output=True, text=True)
-        self.assertEqual(out.returncode, 0)
-        self.assertEqual(out.stdout, "alice\n" + nasty + "\n")
-
     def test_bootstrap_reaches_the_python_script(self):
-        env = dict(os.environ, JMS_ROYALTSX_CONFIG="/nonexistent/config.json")
-        out = subprocess.run(["bash", "-c", jms.BOOTSTRAP],
-                             capture_output=True, text=True, env=env)
+        with tempfile.TemporaryDirectory() as directory:
+            env = dict(os.environ, JMS_ROYALTSX_CONFIG=str(pathlib.Path(directory) / "missing.json"))
+            script = jms.BOOTSTRAP.replace(jms.SCRIPT_PATH, str(REPO / "src" / "jms_royaltsx.py"))
+            out = subprocess.run(["bash", "-c", script],
+                                 capture_output=True, text=True, env=env)
         self.assertEqual(out.returncode, 1)
         self.assertIn("配置文件", out.stderr)
 
@@ -607,9 +632,22 @@ class TestConfigMerge(unittest.TestCase):
         # picks this up too.
         self.assertEqual(jms.DEFAULT_CONFIG["options"]["connection_mode"], "local")
 
+    def test_dynamic_folder_choice_overrides_config_when_provided(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "config.json"
+            for saved, choice, expected in [
+                ("asset", "Yes", "node"), ("node", "No", "asset"), ("node", "", "node"),
+            ]:
+                with self.subTest(saved=saved, choice=choice):
+                    path.write_text(json.dumps({"base_url": "https://x", "options": {"group_by": saved}}))
+                    with patch.object(jms, "CONFIG_PATH", str(path)), patch.dict(os.environ, {
+                        "DynFolder_CustomProperty_SyncJumpServerFolders": choice,
+                    }):
+                        self.assertEqual(jms.load_config()["options"]["group_by"], expected)
+
     def test_example_config_matches_the_code_default(self):
-        import json as _json
-        example = _json.loads((REPO / "config.example.json").read_text(encoding="utf-8"))
+        example = json.loads((REPO / "config.example.json").read_text(encoding="utf-8"))
+        self.assertEqual(example["options"]["group_by"], "asset")
         self.assertEqual(example["options"]["connection_mode"],
                          jms.DEFAULT_CONFIG["options"]["connection_mode"])
 
